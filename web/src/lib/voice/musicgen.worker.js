@@ -16,6 +16,7 @@ let backend = "webgpu";
 let precision = "q4";
 let skipCheck = false; // diagnostics only: load even if the music decoder check fails
 import { Tokenizer } from "./tokenizer.js";
+import { externalize, WEIGHTS } from "./externalize.js";
 // Greedy MusicGen output for a fixed prompt from the native engine (crates/infer/examples/greedy.rs --json): the tokens
 // and the decoded audio's level and zero-crossing rate. The self-check at load compares against it.
 import REFERENCE from "./selfcheck.reference.json";
@@ -66,36 +67,55 @@ async function step(name, f) {
   }
 }
 
-/** Fetch a file through the Cache API, reporting progress as bytes arrive. */
-async function fetchCached(url, onBytes) {
+/**
+ * Make sure a file is in the Cache API, reporting progress as bytes arrive. The download streams straight into the
+ * cache: holding a file in memory while it downloads (and again to join its chunks) took about twice the model's
+ * 572 MB, more than iOS Safari allows a page.
+ */
+async function ensureCached(url, onBytes) {
   const cache = await caches.open(MODEL_CACHE);
   const hit = await cache.match(url);
   if (hit) {
-    const buf = await hit.arrayBuffer();
-    onBytes(buf.byteLength, buf.byteLength);
-    return buf;
+    const size = Number(hit.headers.get("content-length")) || 1;
+    onBytes(size, size);
+    return;
   }
   const res = await fetch(url);
   if (!res.ok) throw new Error(`downloading ${url}: HTTP ${res.status}`);
   const total = Number(res.headers.get("content-length")) || 0;
-  const reader = res.body.getReader();
-  const chunks = [];
   let received = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    received += value.byteLength;
-    onBytes(received, total);
+  const counted = res.body.pipeThrough(
+    new TransformStream({
+      transform(chunk, out) {
+        received += chunk.byteLength;
+        onBytes(received, total);
+        out.enqueue(chunk);
+      },
+    }),
+  );
+  const headers = { "content-type": "application/octet-stream", ...(total ? { "content-length": String(total) } : {}) };
+  await cache.put(url, new Response(counted, { headers }));
+  if (total && received !== total) {
+    await cache.delete(url);
+    throw new Error(`downloading ${url}: got ${received} of ${total} bytes`);
   }
-  const buf = new Uint8Array(received);
-  let at = 0;
-  for (const c of chunks) {
-    buf.set(c, at);
-    at += c.byteLength;
-  }
-  await cache.put(url, new Response(buf, { headers: { "content-type": "application/octet-stream" } }));
-  return buf.buffer;
+}
+
+/**
+ * A session for a cached model file. The weights go in as external data (externalize.js): the WebGPU backend uploads
+ * them straight to the GPU instead of through its WebAssembly memory, which would otherwise hold them twice.
+ */
+async function modelSession(url, options) {
+  const bytes = new Uint8Array(await readCached(url));
+  const { graph } = externalize(bytes);
+  return ort.InferenceSession.create(graph, { ...options, externalData: [{ path: WEIGHTS, data: bytes }] });
+}
+
+/** A cached file's bytes (ensureCached first). */
+async function readCached(url) {
+  const hit = await (await caches.open(MODEL_CACHE)).match(url);
+  if (!hit) throw new Error(`${url} is not in the cache`);
+  return hit.arrayBuffer();
 }
 
 async function loadRuntime() {
@@ -134,7 +154,7 @@ async function load() {
   post({ type: "loading", detail: "Preparing the engine", fraction: 0 });
   const [, core] = await Promise.all([step("loading the ONNX runtime", loadRuntime), step("loading the core", loadCore)]);
 
-  // Download everything first (in parallel), with one combined progress figure.
+  // Download everything first (in parallel, into the cache), with one combined progress figure.
   const FILES = FILE_SETS[precision];
   const names = Object.keys(FILES);
   const progress = Object.fromEntries(names.map((n) => [n, { got: 0, total: 0 }]));
@@ -143,37 +163,48 @@ async function load() {
     const total = names.reduce((s, n) => s + progress[n].total, 0);
     if (total) post({ type: "loading", detail: "Downloading the model", fraction: got / total });
   };
-  const buffers = await Promise.all(
+  await Promise.all(
     names.map((n) =>
       step(`downloading ${FILES[n]}`, () =>
-        fetchCached(REPO + FILES[n], (got, total) => {
+        ensureCached(REPO + FILES[n], (got, total) => {
           progress[n] = { got, total };
           report();
         }),
       ),
     ),
   );
-  const files = Object.fromEntries(names.map((n, i) => [n, buffers[i]]));
 
   const gpu = backend !== "cpu";
-  post({ type: "loading", detail: gpu ? "Starting the model on your GPU" : "Starting the model", fraction: 1 });
-  const tokenizer = new Tokenizer(JSON.parse(new TextDecoder().decode(files.tokenizer)));
+  // From here on memory peaks: the page marks this stage, so a crash here (iOS closes a page that uses too much) is
+  // noticed on the next visit instead of crashing again (voice.js).
+  post({ type: "loading", detail: gpu ? "Starting the model on your GPU" : "Starting the model", fraction: 1, heavy: true });
+  const tokenizer = new Tokenizer(JSON.parse(new TextDecoder().decode(await readCached(REPO + FILES.tokenizer))));
   const options = { executionProviders: [gpu ? "webgpu" : "wasm"] };
   // The decoder's caches stay on the GPU between steps; only the logits come back.
   const keepOnGpu = (names) => Object.fromEntries(names.filter((n) => n.startsWith("present.")).map((n) => [n, "gpu-buffer"]));
-  const decoderSession = async (file) => {
-    if (!gpu) return ort.InferenceSession.create(file, options);
-    const probe = await ort.InferenceSession.create(file, options);
-    const outputs = probe.outputNames;
-    await probe.release();
-    return ort.InferenceSession.create(file, { ...options, preferredOutputLocation: keepOnGpu(outputs) });
+  // Each file is read from the cache just before its session is made, and let go after, so only one model file is in
+  // JavaScript memory at a time (the largest is 302 MB) rather than all 572 MB for the worker's lifetime.
+  const session = (key, extra = {}) => modelSession(REPO + FILES[key], { ...options, ...extra });
+  const decoderSession = async (key, outputs) => {
+    if (!gpu) return session(key);
+    if (!outputs) {
+      // Unknown output names: ask the model (this parses it twice).
+      const probe = await session(key);
+      outputs = probe.outputNames;
+      await probe.release();
+    }
+    return session(key, { preferredOutputLocation: keepOnGpu(outputs) });
   };
+  // The merged q4 decoder's cache outputs, so it needn't be parsed twice to learn them.
+  const mergedOutputs = Array.from({ length: LAYERS }, (_, l) =>
+    ["decoder.key", "decoder.value", "encoder.key", "encoder.value"].map((part) => `present.${l}.${part}`),
+  ).flat();
   // One at a time: onnxruntime-web refuses to create two WebGPU sessions concurrently.
   let [text, decoder, decoderPast, codec] = await step("starting the model", async () => [
-    await ort.InferenceSession.create(files.text, options),
-    await decoderSession(files.decoder),
-    files.decoderPast ? await decoderSession(files.decoderPast) : null,
-    await ort.InferenceSession.create(files.codec, options),
+    await session("text"),
+    await decoderSession("decoder", FILES.decoderPast ? null : mergedOutputs),
+    FILES.decoderPast ? await decoderSession("decoderPast") : null,
+    await session("codec"),
   ]);
   model = { tokenizer, text, decoder, decoderPast, codec, core };
 
@@ -185,7 +216,7 @@ async function load() {
   if (!(await step("checking the audio decoder", codecMatches))) {
     if (!gpu) throw new Error("self-check failed: the audio decoder doesn't match the reference");
     post({ type: "loading", detail: "Checking the engine (audio decoding on the CPU)", fraction: 1 });
-    model.codec = codec = await ort.InferenceSession.create(files.codec, { executionProviders: ["wasm"] });
+    model.codec = codec = await modelSession(REPO + FILES.codec, { executionProviders: ["wasm"] });
     if (!(await step("checking the audio decoder", codecMatches))) {
       throw new Error("self-check failed: the audio decoder doesn't match the reference");
     }

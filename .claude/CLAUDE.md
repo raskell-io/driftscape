@@ -76,6 +76,11 @@ Models live in `~/Library/Application Support/Driftscape/models/musicgen-small/`
 - Vite resolves `onnxruntime-web` with the `onnxruntime-web-use-extern-wasm` condition; the default build makes Vite
   copy the 28 MB wasm into the output.
 - onnxruntime-web refuses to create WebGPU sessions concurrently: create them one by one.
+- Memory (iPhones close pages over ~1–1.5 GB): models load with their weights as external data (voice/externalize.js
+  rewrites the graph so each initializer points into the original file's bytes; nothing is copied). The WebGPU backend
+  then uploads weights straight to the GPU: its wasm memory peaks at 50 MB instead of 756 MB. Downloads stream into
+  Cache Storage, and files are read one at a time. A crash while starting the model leaves a localStorage mark, so the
+  next visit asks before trying again.
 - The tokenizer is checked against the Rust `tokenizers` crate (`npm test`; fixtures from `--example tokenize`).
 - `vite preview` does not pick up a rebuild; restart it. Unregister the service worker when testing a new build.
 - Hosting: Cloudflare Pages, Git-connected to raskell-io/driftscape: root directory `web`, build command

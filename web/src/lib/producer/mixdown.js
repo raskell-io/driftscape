@@ -40,7 +40,8 @@ export class Mixdown {
     if (index < 0) throw new Error("the core refused a take");
     channels.forEach((samples, c) => {
       // A fresh view after every call: the module's memory may have grown and moved.
-      new Float32Array(core.memory.buffer, core.arr_channel(index, c), samples.length).set(samples);
+      const at = core.arr_channel(index, c); // allocates: take memory.buffer after it
+      new Float32Array(core.memory.buffer, at, samples.length).set(samples);
     });
     this.#index.set(takeId, index);
   }
@@ -60,7 +61,10 @@ export class Mixdown {
     }
     const frames = Number(core.arr_render());
     if (frames < 0) throw new Error("the mixdown failed");
-    return [0, 1].map((ch) => new Float32Array(core.memory.buffer, core.arr_output(ch), frames).slice());
+    return [0, 1].map((ch) => {
+      const at = core.arr_output(ch);
+      return new Float32Array(core.memory.buffer, at, frames).slice();
+    });
   }
 }
 
