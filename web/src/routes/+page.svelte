@@ -28,6 +28,7 @@
   let stationId = $state(null);
   let settingsLoaded = $state(false);
 
+  let retryLoad = $state(null); // set when starting the model closed the page last time: call to try again
   let engineState = $state({ phase: "starting", detail: "Looking for an engine", fraction: 0 });
   let voiceLabel = $state("");
   let native = $state(false);
@@ -88,7 +89,14 @@
     refreshLibrary();
     loadCore().then((c) => (core = c), () => {});
 
-    voice = await chooseVoice(({ detail, fraction }) => (engineState = { phase: "loading", detail, fraction }));
+    voice = await chooseVoice(
+      ({ detail, fraction }) => (engineState = { phase: "loading", detail, fraction }),
+      () =>
+        new Promise((resolve) => {
+          engineState = { phase: "died", detail: "Not started", fraction: 0 };
+          retryLoad = resolve;
+        }),
+    );
     native = voice.label.includes("engine");
     engine = new LiveEngine(voice, onEvent);
     engine.setLevel(level / 10);
@@ -332,6 +340,15 @@
   </p>
 </header>
 
+{#if engineState.phase === "died"}
+  <div class="banner" role="alert">
+    <span>
+      Starting the model closed this page last time. This device probably doesn't have enough memory for it (iPhones
+      often don't). On a computer, Chrome, Edge or Safari, or <code>driftscape serve</code>, will run it.
+    </span>
+    <button class="link" onclick={() => retryLoad?.()}>Try again</button>
+  </div>
+{/if}
 {#if engineState.phase === "loading"}
   <div class="loadbar" aria-hidden="true"><span style:--f={engineState.fraction}></span></div>
   <p class="hint">The first visit downloads the model once (about 570 MB). After that it starts in seconds, even offline.</p>

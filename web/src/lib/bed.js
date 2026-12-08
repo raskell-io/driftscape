@@ -14,13 +14,17 @@ export function bedLoop(core, id, sampleRate, seconds = 45, intensity = 0.6, see
   if (index < 0) throw new Error(`no bed "${id}"`);
   const frames = Number(core.bed_loop(index, sampleRate, seconds, seed, intensity));
   if (frames < 0) throw new Error("the core couldn't make that bed");
-  return [0, 1].map((c) => new Float32Array(core.memory.buffer, core.bed_channel(c), frames).slice());
+  return [0, 1].map((c) => {
+    const at = core.bed_channel(c); // before reading memory.buffer: a call can grow (detach) it
+    return new Float32Array(core.memory.buffer, at, frames).slice();
+  });
 }
 
 /** The bed a description calls for ("rain on a tin roof" → "rain"), or null. */
 export function suggestBed(core, text) {
   const bytes = new TextEncoder().encode(text ?? "");
-  new Uint8Array(core.memory.buffer, core.text(bytes.length), bytes.length).set(bytes);
+  const at = core.text(bytes.length); // allocates, which can grow memory and detach the old buffer
+  new Uint8Array(core.memory.buffer, at, bytes.length).set(bytes);
   const i = core.bed_suggest();
   return i >= 0 ? BEDS[i].id : null;
 }

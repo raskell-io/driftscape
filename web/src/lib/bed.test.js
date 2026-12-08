@@ -28,3 +28,12 @@ test("beds come from the Rust core: loops, suggestions, genre rules", { skip: !e
   assert.equal(bedFor(core, ambient, "anything", "fire"), "fire", "a chosen bed wins");
   assert.equal(bedFor(core, realistic, "rain", "off"), null);
 });
+
+test("a suggestion that grows the core's memory still works", { skip: !existsSync(wasm) && "run prepare-assets first" }, async () => {
+  // A fresh core, and words longer than its free memory: core.text() grows memory, detaching the old buffer.
+  const { instance } = await WebAssembly.instantiate(readFileSync(wasm), {});
+  const core = instance.exports;
+  const pages = core.memory.buffer.byteLength;
+  assert.equal(suggestBed(core, "rain on a tin roof ".repeat(20000)), "rain");
+  assert.ok(core.memory.buffer.byteLength > pages, "the test should make memory grow");
+});

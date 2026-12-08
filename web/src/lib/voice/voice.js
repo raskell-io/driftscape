@@ -19,6 +19,25 @@ export class CancelledError extends Error {
 /** Whether an error is a crash inside the engine (a wasm trap), as opposed to an ordinary failure. */
 const isCrash = (message) => /out of bounds|unreachable|RuntimeError|memory access|Aborted|self-check failed/i.test(message);
 
+// Set while the model is being started (where memory peaks), cleared when that ends either way. Still set on the next
+// visit means the page died there: iOS Safari closes a page that uses too much memory and reloads it, which would
+// start the load again and crash again. chooseVoice asks before trying once more.
+const LOADING_MARK = "driftscape-loading";
+const mark = (on) => {
+  try {
+    on ? localStorage.setItem(LOADING_MARK, String(Date.now())) : localStorage.removeItem(LOADING_MARK);
+  } catch {
+    // storage unavailable (private mode): no guard
+  }
+};
+const diedLoading = () => {
+  try {
+    return localStorage.getItem(LOADING_MARK) !== null;
+  } catch {
+    return false;
+  }
+};
+
 export class WorkerVoice {
   #worker;
   #pending = new Map(); // id → { resolve, reject, onProgress }
@@ -54,7 +73,7 @@ export class WorkerVoice {
       this.#onLoading({ detail: attempt.backend === "cpu" ? "Switching to the CPU" : "Switching to a safer setting", fraction: 0 });
     }
     try {
-      await this.#start(attempt);
+      await this.#start(attempt).finally(() => mark(false));
     } catch (e) {
       return this.#tryNext(e);
     }
@@ -72,6 +91,7 @@ export class WorkerVoice {
         const job = this.#pending.get(data.id);
         switch (data.type) {
           case "loading":
+            if (data.heavy) mark(true);
             this.#onLoading({ detail: data.detail, fraction: data.fraction });
             break;
           case "ready":
@@ -171,14 +191,21 @@ export class NativeVoice {
  * The native engine if this page is served by `driftscape serve`, otherwise the in-browser one: on the GPU where the
  * browser's WebGPU works with onnxruntime-web (in Firefox through its JavaScript WebGPU implementation), on the CPU
  * elsewhere. `?engine=cpu|gpu|jsep` and `?precision=q4|f16` in the address force a setup, for testing.
+ *
+ * If starting the in-browser model closed the page last time, `onDiedLoading` is awaited first: it resolves when the
+ * listener asks to try again.
  */
-export async function chooseVoice(onLoading) {
+export async function chooseVoice(onLoading, onDiedLoading) {
   const forced = new URLSearchParams(location.search).get("engine");
   if (!forced) try {
     const res = await fetch("/api/health", { cache: "no-store" });
     if (res.ok && (await res.json()).engine === "driftscape") return new NativeVoice();
   } catch {
     // no native engine here
+  }
+  if (diedLoading() && onDiedLoading) {
+    await onDiedLoading();
+    mark(false);
   }
   const params = new URLSearchParams(location.search);
   const adapter = "gpu" in navigator ? await navigator.gpu.requestAdapter().catch(() => null) : null;
