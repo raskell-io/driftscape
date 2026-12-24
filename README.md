@@ -1,13 +1,8 @@
 <p align="center">
-  <img src=".github/brand/driftscape-icon.svg" alt="" width="96" height="96">
+  <a href="https://driftscape.raskell.io">
+    <img src=".github/assets/banner.png" alt="Driftscape, a music engine: Ambient music, made on your own machine." width="100%">
+  </a>
 </p>
-
-<h1 align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/brand/driftscape-wordmark-dark.svg">
-    <img alt="Driftscape" src=".github/brand/driftscape-wordmark-light.svg" height="56">
-  </picture>
-</h1>
 
 <p align="center">
   <em>Ambient soundscapes, generated on your own machine.</em>
